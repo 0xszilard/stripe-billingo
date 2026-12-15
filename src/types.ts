@@ -7,7 +7,9 @@ export type BillingoVat =
   | `${number}%`
   | "5,5%"
   | "7,7%"
+  | "8,1%"
   | "9,5%"
+  | "25,5%"
   | "AAM"
   | "AM"
   | "EU"
@@ -35,7 +37,14 @@ export type BillingoEntitlement =
   | "NAM_2"
   | "SECOND_HAND"
   | "TAM"
-  | "TRAVEL_AGENCY";
+  | "TRAVEL_AGENCY"
+  | "WITHOUT_ENTITLEMENT";
+
+/** Why an invoice is not sent to NAV Online Számla. */
+export type BillingoDontSendToNavReason =
+  | "dont_send_foreign"
+  | "dont_send_oss"
+  | "dont_send_other";
 
 export type BillingoLanguage =
   | "de"
@@ -132,7 +141,9 @@ export interface BillingoDocumentInsert {
     mediated_service?: boolean;
     without_financial_fulfillment?: boolean;
     round?: "none" | "one" | "five" | "ten";
+    /** @deprecated by Billingo in favor of dont_send_to_nav_reason. */
     no_send_onlineszamla_by_user?: boolean;
+    dont_send_to_nav_reason?: BillingoDontSendToNavReason | null;
     order_number?: string;
     place_id?: number | null;
     instant_payment?: boolean;

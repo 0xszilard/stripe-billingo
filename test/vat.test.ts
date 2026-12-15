@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type Stripe from "stripe";
-import { hungarianSubjectExemptRules } from "../src";
+import {
+  EU_COUNTRIES,
+  EU_STANDARD_VAT_RATES,
+  hungarianSubjectExemptRules,
+  hungarianVatRegisteredRules,
+} from "../src";
 
 const rules = hungarianSubjectExemptRules({
   smeVatNumber: "HU12345678-EX",
@@ -52,5 +57,81 @@ describe("hungarianSubjectExemptRules", () => {
       comments: { domestic: "Custom" },
     });
     expect(custom({ country: "HU", invoice }).comment).toBe("Custom");
+  });
+});
+
+describe("hungarianVatRegisteredRules", () => {
+  const business = {
+    customer_tax_ids: [{ type: "eu_vat", value: "DE123456789" }],
+  } as Stripe.Invoice;
+  const withOss = hungarianVatRegisteredRules({ oss: true });
+  const withoutOss = hungarianVatRegisteredRules({ oss: false });
+
+  it("charges Hungarian VAT to Hungarian customers, businesses included", () => {
+    expect(withOss({ country: "HU", invoice })).toEqual({
+      vat: "27%",
+      comment: undefined,
+      reportToNav: true,
+    });
+    expect(withOss({ country: "HU", invoice: business })).toMatchObject({
+      vat: "27%",
+    });
+  });
+
+  it("reverse charges EU businesses with a VAT number", () => {
+    expect(withOss({ country: "DE", invoice: business })).toMatchObject({
+      vat: "ÁTHK",
+      entitlement: "EUFAD37",
+      comment: expect.stringContaining("Reverse charge"),
+      reportToNav: true,
+    });
+  });
+
+  it("charges the customer country's rate under OSS and skips NAV", () => {
+    expect(withOss({ country: "fi", invoice })).toEqual({
+      vat: "25,5%",
+      comment: expect.stringContaining("OSS"),
+      reportToNav: false,
+      notReportedReason: "dont_send_oss",
+    });
+  });
+
+  it("charges Hungarian VAT to EU consumers without OSS", () => {
+    expect(withoutOss({ country: "DE", invoice })).toEqual({
+      vat: "27%",
+      comment: undefined,
+      reportToNav: true,
+    });
+  });
+
+  it("treats non-EU customers as outside the scope of the VAT Act", () => {
+    expect(withOss({ country: "US", invoice: business })).toMatchObject({
+      vat: "ÁTHK",
+      entitlement: "HO",
+      reportToNav: true,
+    });
+  });
+
+  it("accepts rate, business test and comment overrides", () => {
+    const rules = hungarianVatRegisteredRules({
+      oss: true,
+      domesticVat: "5%",
+      ossRates: { de: "7%" },
+      isBusiness: () => false,
+      comments: { domestic: "Belföld" },
+    });
+    expect(rules({ country: "HU", invoice })).toMatchObject({
+      vat: "5%",
+      comment: "Belföld",
+    });
+    expect(rules({ country: "DE", invoice: business })).toMatchObject({
+      vat: "7%",
+    });
+  });
+
+  it("has a standard rate for every EU country", () => {
+    expect(Object.keys(EU_STANDARD_VAT_RATES).sort()).toEqual(
+      [...EU_COUNTRIES].sort(),
+    );
   });
 });

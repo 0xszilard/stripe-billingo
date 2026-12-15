@@ -3,6 +3,7 @@ import { BillingoClient, type BillingoApi } from "./billingo-client";
 import type {
   BillingoDocument,
   BillingoLanguage,
+  BillingoPartner,
   BillingoPaymentMethod,
 } from "./types";
 import type { VatRuleResolver } from "./vat";
@@ -16,7 +17,38 @@ export const METADATA_KEYS = {
   cancellationId: "billingoCancellationId",
   /** On the Stripe customer: ID of the Billingo partner. */
   partnerId: "billingoPartnerId",
+  /**
+   * On the Stripe customer: tax number the Billingo partner was created
+   * with. When the invoice's tax ID differs, a new partner is created.
+   */
+  partnerTaxCode: "billingoPartnerTaxCode",
 } as const;
+
+/**
+ * Billingo partner tax fields from the customer tax IDs on a Stripe
+ * invoice. A `hu_tin` is a Hungarian tax number; any other tax ID, such as
+ * an EU VAT number from another member state, makes the partner foreign.
+ */
+export function partnerTaxInfo(
+  invoice: Stripe.Invoice,
+): Pick<BillingoPartner, "tax_type" | "taxcode"> {
+  const ids = (invoice.customer_tax_ids ?? []).filter(
+    (id): id is typeof id & { value: string } => !!id.value,
+  );
+
+  const huTin = ids.find((id) => id.type === "hu_tin");
+  if (huTin) return { tax_type: "HAS_TAX_NUMBER", taxcode: huTin.value };
+
+  const foreign = ids.filter(
+    (id) =>
+      id.type !== "hu_tin" &&
+      !(id.type === "eu_vat" && /^HU/i.test(id.value)),
+  );
+  const preferred = foreign.find((id) => id.type === "eu_vat") ?? foreign[0];
+  if (preferred) return { tax_type: "FOREIGN", taxcode: preferred.value };
+
+  return { tax_type: "NO_TAX_NUMBER" };
+}
 
 type Resolvable<T> = T | ((invoice: Stripe.Invoice) => T | Promise<T>);
 
@@ -156,8 +188,13 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
     options?: Stripe.RequestOptions,
   ): Promise<number> {
     const customer = await getCustomer(invoice, options);
+    const tax = partnerTaxInfo(invoice);
+    const taxCode = tax.taxcode ?? "";
+
     const cached = parseId(customer.metadata?.[METADATA_KEYS.partnerId]);
-    if (cached) return cached;
+    const cachedTaxCode =
+      customer.metadata?.[METADATA_KEYS.partnerTaxCode] ?? "";
+    if (cached && cachedTaxCode === taxCode) return cached;
 
     const address = invoice.customer_address;
     const partner = await billingo.createPartner({
@@ -172,14 +209,20 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
         (email): email is string => !!email,
       ),
       phone: invoice.customer_phone ?? customer.phone ?? undefined,
-      tax_type: "NO_TAX_NUMBER",
+      ...tax,
     });
 
     if (!partner.id) throw new Error("Billingo returned a partner without ID");
 
     await stripe.customers.update(
       customer.id,
-      { metadata: { [METADATA_KEYS.partnerId]: String(partner.id) } },
+      {
+        metadata: {
+          [METADATA_KEYS.partnerId]: String(partner.id),
+          // An empty string removes the key in Stripe.
+          [METADATA_KEYS.partnerTaxCode]: taxCode,
+        },
+      },
       options,
     );
 
@@ -267,7 +310,8 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
           unit_price: toMajorUnits(invoice.amount_paid, currency),
           quantity: 1,
           unit,
-          unit_price_type: "net",
+          // amount_paid is what the customer paid, VAT included.
+          unit_price_type: "gross",
           vat: rule.vat,
           ...(rule.entitlement && { entitlement: rule.entitlement }),
         },
@@ -275,6 +319,10 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
       settings: {
         round: "none",
         no_send_onlineszamla_by_user: !rule.reportToNav,
+        ...(!rule.reportToNav &&
+          rule.notReportedReason && {
+            dont_send_to_nav_reason: rule.notReportedReason,
+          }),
         order_number: invoice.number ?? "",
         selected_type: "invoice",
       },

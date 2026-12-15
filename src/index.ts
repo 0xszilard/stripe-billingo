@@ -2,6 +2,7 @@ export {
   createStripeBillingo,
   HANDLED_EVENTS,
   METADATA_KEYS,
+  partnerTaxInfo,
   type CreateInvoiceResult,
   type HandleEventResult,
   type ManualAction,
@@ -17,9 +18,13 @@ export {
 } from "./billingo-client";
 export {
   EU_COUNTRIES,
+  EU_STANDARD_VAT_RATES,
+  euVatNumber,
   hungarianSubjectExemptRules,
+  hungarianVatRegisteredRules,
   isEU,
   type HungarianSubjectExemptOptions,
+  type HungarianVatRegisteredOptions,
   type VatRule,
   type VatRuleResolver,
 } from "./vat";

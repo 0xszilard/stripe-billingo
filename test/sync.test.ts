@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type Stripe from "stripe";
-import { createStripeBillingo, hungarianSubjectExemptRules } from "../src";
+import {
+  createStripeBillingo,
+  hungarianSubjectExemptRules,
+  hungarianVatRegisteredRules,
+} from "../src";
 import { makeBillingo, makeInvoice, makeStripe } from "./helpers";
 
 function setup(
@@ -62,6 +66,7 @@ describe("createInvoice", () => {
           expect.objectContaining({
             name: "Online course",
             unit_price: 129,
+            unit_price_type: "gross",
             vat: "AM",
             entitlement: "AAM",
           }),
@@ -74,7 +79,7 @@ describe("createInvoice", () => {
     );
     expect(stripe.customers.update).toHaveBeenCalledWith(
       "cus_123",
-      { metadata: { billingoPartnerId: "555" } },
+      { metadata: { billingoPartnerId: "555", billingoPartnerTaxCode: "" } },
       undefined,
     );
     expect(stripe.invoices.update).toHaveBeenCalledWith(
@@ -98,6 +103,86 @@ describe("createInvoice", () => {
     expect(billingo.createPartner).not.toHaveBeenCalled();
     expect(billingo.createDocument).toHaveBeenCalledWith(
       expect.objectContaining({ partner_id: 321 }),
+    );
+  });
+
+  it("sends the customer's tax ID to the Billingo partner", async () => {
+    const eu = makeInvoice({
+      customer_tax_ids: [{ type: "eu_vat", value: "DE123456789" }],
+    });
+    const euSetup = setup(eu);
+    await euSetup.sync.createInvoice(eu);
+    expect(euSetup.billingo.createPartner).toHaveBeenCalledWith(
+      expect.objectContaining({ tax_type: "FOREIGN", taxcode: "DE123456789" }),
+    );
+    expect(euSetup.stripe.customers.update).toHaveBeenCalledWith(
+      "cus_123",
+      {
+        metadata: {
+          billingoPartnerId: "555",
+          billingoPartnerTaxCode: "DE123456789",
+        },
+      },
+      undefined,
+    );
+
+    const hu = makeInvoice({
+      customer_tax_ids: [
+        { type: "eu_vat", value: "HU12345678" },
+        { type: "hu_tin", value: "12345678-2-42" },
+      ],
+    });
+    const huSetup = setup(hu);
+    await huSetup.sync.createInvoice(hu);
+    expect(huSetup.billingo.createPartner).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tax_type: "HAS_TAX_NUMBER",
+        taxcode: "12345678-2-42",
+      }),
+    );
+  });
+
+  it("creates a new partner when the customer's tax ID changed", async () => {
+    const invoice = makeInvoice({
+      customer_tax_ids: [{ type: "eu_vat", value: "DE123456789" }],
+      customer: {
+        id: "cus_123",
+        metadata: { billingoPartnerId: "321" },
+      } as unknown as Stripe.Customer,
+    });
+    const { sync, billingo } = setup(invoice);
+
+    await sync.createInvoice(invoice);
+
+    expect(billingo.createPartner).toHaveBeenCalled();
+    expect(billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ partner_id: 555 }),
+    );
+  });
+
+  it("marks OSS invoices as not sent to NAV", async () => {
+    const invoice = makeInvoice();
+    const { sync, billingo } = setup(invoice, {
+      vatRules: hungarianVatRegisteredRules({ oss: true }),
+    });
+
+    await sync.createInvoice(invoice);
+
+    expect(billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        comment: expect.stringContaining("OSS"),
+        items: [
+          expect.objectContaining({
+            unit_price: 129,
+            unit_price_type: "gross",
+            vat: "19%",
+          }),
+        ],
+        settings: expect.objectContaining({
+          no_send_onlineszamla_by_user: true,
+          dont_send_to_nav_reason: "dont_send_oss",
+        }),
+      }),
     );
   });
 

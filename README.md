@@ -2,7 +2,7 @@
 
 Creates [Billingo](https://www.billingo.hu) invoices from paid Stripe invoices. When a whole charge is refunded or a dispute over it is lost, it cancels (storno) the Billingo invoice.
 
-- `invoice.paid`: creates the Billingo partner and invoice, with VAT treatment picked by the customer's country.
+- `invoice.paid`: creates the Billingo partner and invoice, with VAT treatment picked by the customer's country and tax ID. Presets cover subject-exempt sellers and VAT-registered sellers, with or without OSS.
 - Full refund or lost dispute: cancels the Billingo invoice.
 - Partial refund or partially lost dispute: calls your `onManualActionRequired` callback, because a modifier invoice needs a person.
 
@@ -20,7 +20,7 @@ npm install stripe-billingo stripe
 import Stripe from "stripe";
 import {
   createStripeBillingo,
-  hungarianSubjectExemptRules,
+  hungarianVatRegisteredRules,
 } from "stripe-billingo";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
@@ -30,10 +30,7 @@ const billingo = createStripeBillingo({
   billingo: { apiKey: process.env.BILLINGO_API_KEY! },
   blockId: 123456, // Billingo invoice block (számlatömb)
   itemName: "Online kurzus és platform hozzáférés",
-  vatRules: hungarianSubjectExemptRules({
-    smeVatNumber: "HU12345678-EX",
-    smeCountries: ["AT", "DE", "FR"],
-  }),
+  vatRules: hungarianVatRegisteredRules({ oss: true }), // see "VAT rules"
   onManualActionRequired: async (action) => {
     // Send to Slack, email, a task queue, etc.
     console.warn(
@@ -99,14 +96,57 @@ A `VatRule` sets the Billingo VAT code, the optional exemption entitlement, the 
 
 ```ts
 interface VatRule {
-  vat: BillingoVat; // "27%", "AAM", "AM", "ÁTHK", ...
-  entitlement?: BillingoEntitlement; // "AAM", "HO", ...
+  vat: BillingoVat; // "27%", "19%", "AAM", "AM", "ÁTHK", ...
+  entitlement?: BillingoEntitlement; // "AAM", "EUFAD37", "HO", ...
   comment?: string;
   reportToNav: boolean;
+  notReportedReason?: "dont_send_foreign" | "dont_send_oss" | "dont_send_other";
 }
 ```
 
-The package includes one preset, `hungarianSubjectExemptRules`. It is for a Hungarian seller under subject-based VAT exemption (alanyi adómentesség) who is also registered in the EU SME scheme:
+The line item is sent to Billingo as a gross price: the invoice's `amount_paid`, which is what the customer paid with VAT included. Billingo works out the net amount and the VAT from the rule's rate. For exempt and out-of-scope codes, gross and net are the same.
+
+The package includes two presets.
+
+### VAT-registered seller (with or without OSS)
+
+`hungarianVatRegisteredRules` is for a VAT-registered Hungarian seller of services, such as online courses or other electronically supplied services:
+
+```ts
+vatRules: hungarianVatRegisteredRules({
+  oss: true, // registered for the One-Stop Shop union scheme
+}),
+```
+
+| Customer | VAT | Entitlement | Reported to NAV |
+| --- | --- | --- | --- |
+| Hungary (consumer or business) | `27%` | | yes |
+| Other EU, business with a VAT number | `ÁTHK` (reverse charge) | `EUFAD37` | yes |
+| Other EU, consumer, `oss: true` | Customer country's rate, e.g. `19%` for DE | | no (`dont_send_oss`) |
+| Other EU, consumer, `oss: false` | `27%` | | yes |
+| Outside the EU | `ÁTHK` | `HO` | yes |
+
+Set `oss: false` while your cross-border sales to EU consumers stay under the EUR 10,000 yearly threshold and you have not opted into OSS.
+
+Options:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `oss` | (required) | Whether you are registered for OSS. |
+| `ossRates` | `EU_STANDARD_VAT_RATES` | Override the rate for some countries, e.g. `{ DE: "7%" }` for a reduced rate. |
+| `domesticVat` | `"27%"` | VAT for Hungarian customers, and for EU consumers without OSS. |
+| `isBusiness` | has an `eu_vat` tax ID | `({ country, invoice }) => boolean`. Decides whether an EU customer gets reverse charge. |
+| `comments` | | Override the invoice comment for `domestic`, `reverseCharge`, `oss`, `euConsumer` or `nonEu`. |
+
+`EU_STANDARD_VAT_RATES` holds each member state's standard rate as of 2026. Rates change, and some countries apply a reduced rate to some services. Check the rates for what you sell.
+
+The customer's VAT number comes from the tax IDs on the Stripe invoice. Stripe copies them onto the invoice at finalization but does not check them against VIES there. Validate the number before the invoice is finalized, for example with Stripe's tax ID verification, or check it in `isBusiness`.
+
+If you use Stripe Tax, its rate must match the rule's rate, since Billingo recalculates the VAT from the gross amount. A mismatch shows up as a different net amount in Billingo than in Stripe.
+
+### Subject-exempt seller in the EU SME scheme
+
+`hungarianSubjectExemptRules` is for a Hungarian seller under subject-based VAT exemption (alanyi adómentesség) who is also registered in the EU SME scheme:
 
 | Customer country | VAT | Entitlement | Reported to NAV |
 | --- | --- | --- | --- |
@@ -114,6 +154,8 @@ The package includes one preset, `hungarianSubjectExemptRules`. It is for a Hung
 | In `smeCountries` | `AM` | `AAM` | no |
 | Other EU | `AAM` | | yes |
 | Outside the EU | `ÁTHK` | `HO` | yes |
+
+### Your own rules
 
 For any other setup, write your own resolver:
 
@@ -135,6 +177,7 @@ IDs are stored in Stripe metadata:
 | `billingoDocumentId` | invoice | Billingo invoice ID |
 | `billingoCancellationId` | invoice | Billingo storno document ID |
 | `billingoPartnerId` | customer | Billingo partner ID |
+| `billingoPartnerTaxCode` | customer | Tax number the Billingo partner was created with |
 
 The Stripe invoice ID is also sent to Billingo as `vendor_id`. Before creating an invoice, the library checks both, so a retried webhook does not create a second Billingo invoice, even when an earlier attempt created the document but failed to write its ID back to Stripe.
 
@@ -143,8 +186,8 @@ Two deliveries of the same event processed at the same moment can still race. If
 ## Limitations
 
 - One line item per invoice, priced at the invoice's `amount_paid` as a net amount.
-- Partners are created with tax type `NO_TAX_NUMBER`. Customer tax IDs from Stripe are not sent.
-- The Billingo partner is created once per Stripe customer and reused. Later address changes in Stripe are not copied to Billingo.
+- The Billingo partner's tax number comes from the invoice's customer tax IDs. A `hu_tin` makes the partner `HAS_TAX_NUMBER`. Any other tax ID, preferring `eu_vat`, makes it `FOREIGN`. Without one, the partner is `NO_TAX_NUMBER`. A Hungarian business needs a `hu_tin` tax ID in Stripe, since an `HU` EU VAT number alone is not its domestic tax number.
+- The Billingo partner is created once per Stripe customer and reused. When the customer's tax ID changes, a new partner is created. Later address changes in Stripe are not copied to Billingo.
 - A refund cancels the invoice only when that single refund covers the whole charge. Several partial refunds that add up to the full amount each trigger `onManualActionRequired`.
 - The conversion rate to HUF is Billingo's rate on the day the invoice is created.
 
