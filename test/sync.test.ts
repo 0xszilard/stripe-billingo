@@ -1,0 +1,326 @@
+import { describe, expect, it, vi } from "vitest";
+import type Stripe from "stripe";
+import { createStripeBillingo, hungarianSubjectExemptRules } from "../src";
+import { makeBillingo, makeInvoice, makeStripe } from "./helpers";
+
+function setup(
+  invoice = makeInvoice(),
+  extra: Partial<Parameters<typeof createStripeBillingo>[0]> = {},
+  chargeAmount?: number,
+) {
+  const stripe = makeStripe(invoice, chargeAmount);
+  const billingo = makeBillingo();
+  const onManualActionRequired = vi.fn();
+  const sync = createStripeBillingo({
+    stripe,
+    billingo,
+    blockId: 42,
+    itemName: "Online course",
+    vatRules: hungarianSubjectExemptRules({
+      smeVatNumber: "HU12345678-EX",
+      smeCountries: ["AT", "DE"],
+    }),
+    onManualActionRequired,
+    ...extra,
+  });
+  return { sync, stripe, billingo, onManualActionRequired };
+}
+
+describe("createInvoice", () => {
+  it("creates a Billingo invoice and stores IDs on Stripe objects", async () => {
+    const { sync, stripe, billingo } = setup();
+
+    const result = await sync.createInvoice(makeInvoice());
+
+    expect(result.status).toBe("created");
+    expect(billingo.createPartner).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Test Customer",
+        emails: ["customer@example.com"],
+        tax_type: "NO_TAX_NUMBER",
+        address: {
+          country_code: "DE",
+          post_code: "10115",
+          city: "Berlin",
+          address: "Street 1",
+        },
+      }),
+    );
+    expect(billingo.getConversionRate).toHaveBeenCalledWith("EUR", "HUF");
+    expect(billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        vendor_id: "in_123",
+        partner_id: 555,
+        block_id: 42,
+        type: "invoice",
+        fulfillment_date: "2025-12-15",
+        due_date: "2025-12-15",
+        currency: "EUR",
+        conversion_rate: 390.5,
+        paid: true,
+        items: [
+          expect.objectContaining({
+            name: "Online course",
+            unit_price: 129,
+            vat: "AM",
+            entitlement: "AAM",
+          }),
+        ],
+        settings: expect.objectContaining({
+          no_send_onlineszamla_by_user: true,
+          order_number: "ABC-0001",
+        }),
+      }),
+    );
+    expect(stripe.customers.update).toHaveBeenCalledWith(
+      "cus_123",
+      { metadata: { billingoPartnerId: "555" } },
+      undefined,
+    );
+    expect(stripe.invoices.update).toHaveBeenCalledWith(
+      "in_123",
+      { metadata: { billingoDocumentId: "777" } },
+      undefined,
+    );
+  });
+
+  it("reuses the partner ID cached on the customer", async () => {
+    const invoice = makeInvoice({
+      customer: {
+        id: "cus_123",
+        metadata: { billingoPartnerId: "321" },
+      } as unknown as Stripe.Customer,
+    });
+    const { sync, billingo } = setup(invoice);
+
+    await sync.createInvoice(invoice);
+
+    expect(billingo.createPartner).not.toHaveBeenCalled();
+    expect(billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ partner_id: 321 }),
+    );
+  });
+
+  it("does nothing when the invoice already has a Billingo document", async () => {
+    const invoice = makeInvoice({ metadata: { billingoDocumentId: "777" } });
+    const { sync, billingo } = setup(invoice);
+
+    const result = await sync.createInvoice(invoice);
+
+    expect(result).toMatchObject({ status: "exists", documentId: 777 });
+    expect(billingo.createDocument).not.toHaveBeenCalled();
+  });
+
+  it("recovers a document created on an earlier attempt via vendor_id", async () => {
+    const { sync, stripe, billingo } = setup();
+    billingo.getDocumentByVendorId.mockResolvedValueOnce({ id: 999 });
+
+    const result = await sync.createInvoice(makeInvoice());
+
+    expect(result).toMatchObject({ status: "exists", documentId: 999 });
+    expect(billingo.createDocument).not.toHaveBeenCalled();
+    expect(stripe.invoices.update).toHaveBeenCalledWith(
+      "in_123",
+      { metadata: { billingoDocumentId: "999" } },
+      undefined,
+    );
+  });
+
+  it("skips invoices rejected by shouldInvoice", async () => {
+    const { sync, billingo } = setup(makeInvoice(), {
+      shouldInvoice: (inv) => inv.metadata?.entity === "kft",
+    });
+
+    const result = await sync.createInvoice(makeInvoice());
+
+    expect(result).toMatchObject({ status: "skipped", reason: "filtered" });
+    expect(billingo.createDocument).not.toHaveBeenCalled();
+  });
+
+  it("skips unpaid invoices", async () => {
+    const invoice = makeInvoice({ status: "open" });
+    const { sync, billingo } = setup(invoice);
+
+    const result = await sync.createInvoice(invoice);
+
+    expect(result).toMatchObject({ status: "skipped", reason: "not_paid" });
+    expect(billingo.createDocument).not.toHaveBeenCalled();
+  });
+
+  it("uses rate 1 for HUF and handles zero-decimal currencies", async () => {
+    const huf = setup(makeInvoice({ currency: "huf", amount_paid: 1000000 }));
+    await huf.sync.createInvoice(
+      makeInvoice({ currency: "huf", amount_paid: 1000000 }),
+    );
+    expect(huf.billingo.getConversionRate).not.toHaveBeenCalled();
+    expect(huf.billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversion_rate: 1,
+        items: [expect.objectContaining({ unit_price: 10000 })],
+      }),
+    );
+
+    const jpy = setup(makeInvoice({ currency: "jpy", amount_paid: 5000 }));
+    await jpy.sync.createInvoice(
+      makeInvoice({ currency: "jpy", amount_paid: 5000 }),
+    );
+    expect(jpy.billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        items: [expect.objectContaining({ unit_price: 5000 })],
+      }),
+    );
+  });
+});
+
+describe("refunds and disputes", () => {
+  const refund = (amount: number, status = "succeeded") =>
+    ({
+      id: "re_1",
+      amount,
+      currency: "eur",
+      status,
+      reason: "requested_by_customer",
+      payment_intent: "pi_1",
+      charge: "ch_123",
+    }) as unknown as Stripe.Refund;
+
+  const paidInvoice = () =>
+    makeInvoice({ metadata: { billingoDocumentId: "777" } });
+
+  it("cancels the Billingo invoice on a full refund", async () => {
+    const { sync, stripe, billingo } = setup(paidInvoice());
+
+    const result = await sync.handleRefund(refund(12900));
+
+    expect(result).toMatchObject({ status: "cancelled", documentId: 777 });
+    expect(billingo.cancelDocument).toHaveBeenCalledWith(777, {
+      cancellation_reason: "Vásárlástól való elállás / requested_by_customer",
+    });
+    expect(stripe.invoices.update).toHaveBeenCalledWith(
+      "in_123",
+      { metadata: { billingoCancellationId: "888" } },
+      undefined,
+    );
+  });
+
+  it("calls onManualActionRequired on a partial refund", async () => {
+    const { sync, billingo, onManualActionRequired } = setup(paidInvoice());
+
+    const result = await sync.handleRefund(refund(5000));
+
+    expect(result.status).toBe("manual_action_required");
+    expect(billingo.cancelDocument).not.toHaveBeenCalled();
+    expect(onManualActionRequired).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "partial_refund",
+        billingoDocumentId: 777,
+        amountPaid: 12900,
+        amountReversed: 5000,
+        currency: "eur",
+      }),
+    );
+  });
+
+  it("ignores refunds that have not succeeded", async () => {
+    const { sync, stripe } = setup(paidInvoice());
+
+    const result = await sync.handleRefund(refund(12900, "pending"));
+
+    expect(result).toMatchObject({ status: "skipped", reason: "not_succeeded" });
+    expect(stripe.invoicePayments.list).not.toHaveBeenCalled();
+  });
+
+  it("does not cancel twice", async () => {
+    const invoice = makeInvoice({
+      metadata: { billingoDocumentId: "777", billingoCancellationId: "888" },
+    });
+    const { sync, billingo } = setup(invoice);
+
+    const result = await sync.handleRefund(refund(12900));
+
+    expect(result).toMatchObject({ status: "skipped", reason: "already_cancelled" });
+    expect(billingo.cancelDocument).not.toHaveBeenCalled();
+  });
+
+  it("throws when a full refund has no Billingo document to cancel", async () => {
+    const { sync } = setup(makeInvoice());
+
+    await expect(sync.handleRefund(refund(12900))).rejects.toThrow(
+      "No Billingo document found",
+    );
+  });
+
+  it("cancels on a lost dispute over the whole charge", async () => {
+    const { sync, billingo } = setup(paidInvoice());
+
+    const result = await sync.handleDisputeClosed({
+      id: "dp_1",
+      status: "lost",
+      amount: 12900,
+      currency: "eur",
+      reason: "fraudulent",
+      payment_intent: "pi_1",
+      charge: "ch_123",
+    } as unknown as Stripe.Dispute);
+
+    expect(result.status).toBe("cancelled");
+    expect(billingo.cancelDocument).toHaveBeenCalledWith(777, {
+      cancellation_reason: "Vásárlástól való elállás / fraudulent",
+    });
+  });
+
+  it("ignores won disputes", async () => {
+    const { sync, billingo } = setup(paidInvoice());
+
+    const result = await sync.handleDisputeClosed({
+      status: "won",
+    } as unknown as Stripe.Dispute);
+
+    expect(result).toMatchObject({ status: "skipped", reason: "not_lost" });
+    expect(billingo.cancelDocument).not.toHaveBeenCalled();
+  });
+});
+
+describe("handleEvent", () => {
+  it("passes the connected account context to Stripe calls", async () => {
+    const { sync, stripe } = setup();
+
+    await sync.handleEvent({
+      type: "invoice.paid",
+      context: "acct_1",
+      data: { object: { id: "in_123" } },
+    } as unknown as Stripe.Event);
+
+    expect(stripe.invoices.retrieve).toHaveBeenCalledWith(
+      "in_123",
+      { expand: ["customer"] },
+      { stripeContext: "acct_1" },
+    );
+  });
+
+  it("ignores refund.updated events that did not change the status", async () => {
+    const { sync, stripe } = setup();
+
+    const result = await sync.handleEvent({
+      type: "refund.updated",
+      data: {
+        object: { status: "succeeded" },
+        previous_attributes: { metadata: {} },
+      },
+    } as unknown as Stripe.Event);
+
+    expect(result).toEqual({ status: "ignored" });
+    expect(stripe.invoicePayments.list).not.toHaveBeenCalled();
+  });
+
+  it("ignores unrelated events", async () => {
+    const { sync } = setup();
+
+    const result = await sync.handleEvent({
+      type: "customer.created",
+      data: { object: {} },
+    } as unknown as Stripe.Event);
+
+    expect(result).toEqual({ status: "ignored" });
+  });
+});

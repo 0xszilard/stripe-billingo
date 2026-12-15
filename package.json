@@ -1,0 +1,64 @@
+{
+  "name": "stripe-billingo",
+  "version": "0.1.0",
+  "description": "Create Billingo invoices from paid Stripe invoices, and cancel them on full refunds and lost disputes.",
+  "keywords": [
+    "stripe",
+    "billingo",
+    "invoice",
+    "szamla",
+    "nav",
+    "webhook",
+    "hungary"
+  ],
+  "license": "MIT",
+  "author": "0xszilard",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xszilard/stripe-billingo.git"
+  },
+  "homepage": "https://github.com/0xszilard/stripe-billingo#readme",
+  "bugs": {
+    "url": "https://github.com/0xszilard/stripe-billingo/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "peerDependencies": {
+    "stripe": ">=18"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "stripe": "^23.3.0",
+    "tsup": "^9.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
