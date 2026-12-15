@@ -21,4 +21,8 @@ jobs:
       - name: Check the tag matches package.json
         run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
       - run: npm ci
-      - run: npm publish # prepublishOnly runs typecheck, tests and build
+      # Build explicitly: npm's docs don't say whether `npm stage publish`
+      # runs prepublishOnly the way `npm publish` does.
+      - run: npm run typecheck && npm test && npm run build
+      - run: npm stage publish --provenance # approve on npmjs.com to release
+
