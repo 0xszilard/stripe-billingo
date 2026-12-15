@@ -50,6 +50,12 @@ export const EU_STANDARD_VAT_RATES: Readonly<Record<string, BillingoVat>> = {
   SE: "25%", SI: "22%", SK: "23%",
 };
 
+/** The rate of a Billingo VAT value in percent, e.g. 25.5 for "25,5%". Codes such as AAM or ÁTHK are 0. */
+export function vatPercent(vat: BillingoVat): number {
+  const match = /^(\d+(?:,\d+)?)%$/.exec(vat);
+  return match ? Number(match[1]!.replace(",", ".")) : 0;
+}
+
 /** The customer's EU VAT number from the tax IDs on a Stripe invoice. */
 export function euVatNumber(invoice: Stripe.Invoice): string | null {
   return (

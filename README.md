@@ -5,6 +5,7 @@ Creates [Billingo](https://www.billingo.hu) invoices from paid Stripe invoices. 
 - `invoice.paid`: creates the Billingo partner and invoice, with VAT treatment picked by the customer's country and tax ID. Presets cover subject-exempt sellers and VAT-registered sellers, with or without OSS.
 - Full refund or lost dispute: cancels the Billingo invoice.
 - Partial refund or partially lost dispute: calls your `onManualActionRequired` callback, because a modifier invoice needs a person.
+- Stripe-calculated tax that does not match your VAT rule: creates the invoice for the amount Stripe charged and calls `onManualActionRequired` so a person can check it.
 
 No runtime dependencies. `stripe` (v18 or later) is a peer dependency. Billingo API v3 is called with `fetch`, so it runs on Node 18+, Bun, Deno and edge runtimes.
 
@@ -33,6 +34,13 @@ const billingo = createStripeBillingo({
   vatRules: hungarianVatRegisteredRules({ oss: true }), // see "VAT rules"
   onManualActionRequired: async (action) => {
     // Send to Slack, email, a task queue, etc.
+    if (action.kind === "tax_mismatch") {
+      console.warn(
+        `Stripe invoice ${action.invoice.number}: Stripe charged ${action.stripeTaxRate}% tax,`,
+        `Billingo invoice ${action.billingoDocumentId} uses ${action.rule.vat}`,
+      );
+      return;
+    }
     console.warn(
       `${action.kind}: issue a modifier invoice for Stripe invoice ${action.invoice.number}`,
       `(Billingo document ${action.billingoDocumentId})`,
@@ -81,8 +89,9 @@ Every method returns a result object with a `status`: `created`, `exists`, `canc
 | `blockId` | yes | | Billingo invoice block ID, or `(invoice) => number`. |
 | `itemName` | yes | | Line item name, or `(invoice) => string`. |
 | `vatRules` | yes | | `({ country, invoice }) => VatRule`. See below. |
-| `onManualActionRequired` | yes | | Called for partial refunds and partially lost disputes. |
+| `onManualActionRequired` | yes | | Called for partial refunds, partially lost disputes and Stripe tax that does not match the VAT rule. Check `action.kind`. |
 | `shouldInvoice` | no | all invoices | `(invoice) => boolean`. Return `false` to leave an invoice out, for example one issued by another legal entity. Applied to refunds and disputes too. |
+| `invoiceZeroAmounts` | no | `false` | Also invoice paid invoices with an `amount_paid` of 0, such as a trial's first invoice or one covered by a 100% coupon. By default they are skipped with reason `zero_amount`. |
 | `unit` | no | `"db"` | Line item unit. |
 | `language` | no | `"hu"` | Invoice language. |
 | `paymentMethod` | no | `"online_bankcard"` | Billingo payment method. |
@@ -142,7 +151,26 @@ Options:
 
 The customer's VAT number comes from the tax IDs on the Stripe invoice. Stripe copies them onto the invoice at finalization but does not check them against VIES there. Validate the number before the invoice is finalized, for example with Stripe's tax ID verification, or check it in `isBusiness`.
 
-If you use Stripe Tax, its rate must match the rule's rate, since Billingo recalculates the VAT from the gross amount. A mismatch shows up as a different net amount in Billingo than in Stripe.
+### Invoices with Stripe-calculated tax
+
+When Stripe calculated tax on the invoice (Stripe Tax or tax rates, so `total_taxes` is not empty), the Billingo invoice is still created for `amount_paid`, the amount Stripe charged. The library then compares Stripe's tax with the tax the rule's rate gives on the same net amount. If they differ by more than 1%, it calls `onManualActionRequired` with:
+
+```ts
+{
+  kind: "tax_mismatch",
+  invoice,             // the Stripe invoice
+  billingoDocumentId,  // the Billingo invoice that was created
+  amountPaid,          // minor units, VAT included
+  currency,
+  rule,                // the VatRule the Billingo invoice used
+  stripeTaxAmount,     // minor units
+  expectedTaxAmount,   // minor units, from the rule's rate
+  stripeTaxRate,       // percent of the net amount, e.g. 27
+  requestOptions,
+}
+```
+
+A 0 tax from Stripe matches a rule without a rate, such as reverse charge (`ÁTHK`). The Billingo invoice uses the rule's rate, so on a mismatch its net amount differs from Stripe's. Fix the rule or the Stripe tax settings, and issue a modifier invoice if needed. The callback runs after the invoice is created: if it throws, a retried webhook finds the invoice and does not call it again.
 
 ### Subject-exempt seller in the EU SME scheme
 
@@ -189,7 +217,7 @@ Two deliveries of the same event processed at the same moment can still race. If
 - The Billingo partner's tax number comes from the invoice's customer tax IDs. A `hu_tin` makes the partner `HAS_TAX_NUMBER`. Any other tax ID, preferring `eu_vat`, makes it `FOREIGN`. Without one, the partner is `NO_TAX_NUMBER`. A Hungarian business needs a `hu_tin` tax ID in Stripe, since an `HU` EU VAT number alone is not its domestic tax number.
 - The Billingo partner is created once per Stripe customer and reused. When the customer's tax ID changes, a new partner is created. Later address changes in Stripe are not copied to Billingo.
 - A refund cancels the invoice only when that single refund covers the whole charge. Several partial refunds that add up to the full amount each trigger `onManualActionRequired`.
-- The conversion rate to HUF is Billingo's rate on the day the invoice is created.
+- The conversion rate to HUF is Billingo's rate on the fulfillment date, the day the Stripe invoice was paid in `timeZone`.
 
 ## Development
 

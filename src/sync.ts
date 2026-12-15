@@ -6,7 +6,7 @@ import type {
   BillingoPartner,
   BillingoPaymentMethod,
 } from "./types";
-import type { VatRuleResolver } from "./vat";
+import { vatPercent, type VatRule, type VatRuleResolver } from "./vat";
 import { formatDate, idOf, parseId, toMajorUnits } from "./utils";
 
 /** Metadata keys written to Stripe objects. */
@@ -52,7 +52,10 @@ export function partnerTaxInfo(
 
 type Resolvable<T> = T | ((invoice: Stripe.Invoice) => T | Promise<T>);
 
-export interface ManualAction {
+export type ManualAction = ReversalManualAction | TaxMismatchManualAction;
+
+/** A partial refund or partially lost dispute that needs a modifier invoice. */
+export interface ReversalManualAction {
   kind: "partial_refund" | "partial_dispute";
   /** The Stripe invoice the reversed payment belongs to. */
   invoice: Stripe.Invoice;
@@ -69,6 +72,55 @@ export interface ManualAction {
   requestOptions?: Stripe.RequestOptions;
 }
 
+/**
+ * The tax Stripe calculated on the invoice does not match the VAT rule's
+ * rate. The Billingo invoice was still created, for the amount the
+ * customer paid, at the rule's rate. Check it, and issue a modifier
+ * invoice if the rule was wrong.
+ */
+export interface TaxMismatchManualAction {
+  kind: "tax_mismatch";
+  invoice: Stripe.Invoice;
+  /** The Billingo invoice that was created. */
+  billingoDocumentId: number;
+  /** Amount paid on the invoice, VAT included, in minor units. */
+  amountPaid: number;
+  currency: string;
+  /** The VAT rule the Billingo invoice was created with. */
+  rule: VatRule;
+  /** Tax Stripe calculated, in minor units. */
+  stripeTaxAmount: number;
+  /** Tax the rule's rate gives on the same net amount, in minor units. */
+  expectedTaxAmount: number;
+  /** Stripe's tax as a percentage of the net amount, or null when the net amount is 0. */
+  stripeTaxRate: number | null;
+  /** The request options used for Stripe calls, e.g. a connected account. */
+  requestOptions?: Stripe.RequestOptions;
+}
+
+/**
+ * Compares the tax Stripe calculated with the VAT rule's rate. Returns
+ * null when they agree, or when Stripe calculated no tax on the invoice.
+ */
+function findTaxMismatch(invoice: Stripe.Invoice, rule: VatRule) {
+  const taxes = invoice.total_taxes;
+  if (!taxes?.length) return null;
+
+  const stripeTaxAmount = taxes.reduce((sum, tax) => sum + tax.amount, 0);
+  const net = invoice.total_excluding_tax ?? invoice.total - stripeTaxAmount;
+  const expectedTaxAmount = Math.round((net * vatPercent(rule.vat)) / 100);
+  // Stripe rounds tax per line item, so allow a small difference.
+  const tolerance = Math.max(1, Math.round(stripeTaxAmount * 0.01));
+  if (Math.abs(expectedTaxAmount - stripeTaxAmount) <= tolerance) return null;
+
+  return {
+    stripeTaxAmount,
+    expectedTaxAmount,
+    stripeTaxRate:
+      net > 0 ? Math.round((stripeTaxAmount / net) * 10000) / 100 : null,
+  };
+}
+
 export interface StripeBillingoConfig {
   stripe: Stripe;
   /** A Billingo API key, or your own BillingoApi implementation. */
@@ -81,7 +133,8 @@ export interface StripeBillingoConfig {
   itemName: Resolvable<string>;
   /**
    * Called when a partial refund or a partially lost dispute needs a
-   * modifier invoice, which this library does not create.
+   * modifier invoice, which this library does not create, and when the tax
+   * Stripe calculated does not match the VAT rule.
    */
   onManualActionRequired: (action: ManualAction) => void | Promise<void>;
   /**
@@ -89,6 +142,12 @@ export interface StripeBillingoConfig {
    * issued by another legal entity. Also applied to refunds and disputes.
    */
   shouldInvoice?: (invoice: Stripe.Invoice) => boolean | Promise<boolean>;
+  /**
+   * Create Billingo invoices for paid invoices with an amount_paid of 0,
+   * such as the first invoice of a trial or one covered by a 100% coupon.
+   * Default false: they are skipped with reason "zero_amount".
+   */
+  invoiceZeroAmounts?: boolean;
   /** Line item unit. Default "db". */
   unit?: string;
   /** Invoice language. Default "hu". */
@@ -109,7 +168,7 @@ export interface StripeBillingoConfig {
 export type CreateInvoiceResult =
   | { status: "created"; documentId: number; document: BillingoDocument; invoice: Stripe.Invoice }
   | { status: "exists"; documentId: number; invoice: Stripe.Invoice }
-  | { status: "skipped"; reason: "not_paid" | "filtered"; invoice: Stripe.Invoice };
+  | { status: "skipped"; reason: "not_paid" | "zero_amount" | "filtered"; invoice: Stripe.Invoice };
 
 export type ReversalResult =
   | { status: "cancelled"; documentId: number; cancellation: BillingoDocument; invoice: Stripe.Invoice }
@@ -156,6 +215,7 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
   const cancellationReason =
     config.cancellationReason ?? defaultCancellationReason;
   const shouldInvoice = config.shouldInvoice ?? (() => true);
+  const invoiceZeroAmounts = config.invoiceZeroAmounts ?? false;
 
   const resolve = async <T>(value: Resolvable<T>, invoice: Stripe.Invoice) =>
     typeof value === "function"
@@ -229,9 +289,10 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
     return partner.id;
   }
 
-  async function getConversionRate(currency: string) {
+  /** The rate on the fulfillment date, which the VAT in HUF is converted at. */
+  async function getConversionRate(currency: string, date: string) {
     if (currency === "HUF") return 1;
-    return billingo.getConversionRate(currency, "HUF");
+    return billingo.getConversionRate(currency, "HUF", date);
   }
 
   /**
@@ -255,6 +316,8 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
 
     if (invoice.status !== "paid")
       return { status: "skipped", reason: "not_paid", invoice };
+    if (invoice.amount_paid === 0 && !invoiceZeroAmounts)
+      return { status: "skipped", reason: "zero_amount", invoice };
     if (!(await shouldInvoice(invoice)))
       return { status: "skipped", reason: "filtered", invoice };
 
@@ -277,6 +340,10 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
       invoice.customer_address?.country ?? defaultCountry
     ).toUpperCase();
     const currency = invoice.currency.toUpperCase();
+    const fulfillmentDate = formatDate(
+      invoice.status_transitions?.paid_at ?? invoice.created,
+      timeZone,
+    );
 
     const [partnerId, rule, blockId, itemName, conversionRate] =
       await Promise.all([
@@ -284,7 +351,7 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
         config.vatRules({ country, invoice }),
         resolve(config.blockId, invoice),
         resolve(config.itemName, invoice),
-        getConversionRate(currency),
+        getConversionRate(currency, fulfillmentDate),
       ]);
 
     const document = await billingo.createDocument({
@@ -292,10 +359,7 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
       partner_id: partnerId,
       block_id: blockId,
       type: "invoice",
-      fulfillment_date: formatDate(
-        invoice.status_transitions?.paid_at ?? invoice.created,
-        timeZone,
-      ),
+      fulfillment_date: fulfillmentDate,
       due_date: formatDate(invoice.due_date ?? invoice.created, timeZone),
       payment_method: paymentMethod,
       language,
@@ -336,6 +400,21 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
       { metadata: { [METADATA_KEYS.documentId]: String(document.id) } },
       options,
     );
+
+    // Invoices with Stripe-calculated tax keep the amount Stripe charged.
+    // A rate that disagrees with the rule is reported, not corrected.
+    const mismatch = findTaxMismatch(invoice, rule);
+    if (mismatch)
+      await config.onManualActionRequired({
+        kind: "tax_mismatch",
+        invoice,
+        billingoDocumentId: document.id,
+        amountPaid: invoice.amount_paid,
+        currency: invoice.currency,
+        rule,
+        ...mismatch,
+        requestOptions: options,
+      });
 
     return { status: "created", documentId: document.id, document, invoice };
   }

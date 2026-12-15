@@ -6,6 +6,7 @@ import {
   hungarianSubjectExemptRules,
   hungarianVatRegisteredRules,
 } from "../src";
+import { vatPercent } from "../src/vat";
 
 const rules = hungarianSubjectExemptRules({
   smeVatNumber: "HU12345678-EX",
@@ -133,5 +134,14 @@ describe("hungarianVatRegisteredRules", () => {
     expect(Object.keys(EU_STANDARD_VAT_RATES).sort()).toEqual(
       [...EU_COUNTRIES].sort(),
     );
+  });
+});
+
+describe("vatPercent", () => {
+  it("parses Billingo rates and treats codes as 0", () => {
+    expect(vatPercent("27%")).toBe(27);
+    expect(vatPercent("25,5%")).toBe(25.5);
+    expect(vatPercent("ÁTHK")).toBe(0);
+    expect(vatPercent("AAM")).toBe(0);
   });
 });

@@ -50,7 +50,11 @@ describe("createInvoice", () => {
         },
       }),
     );
-    expect(billingo.getConversionRate).toHaveBeenCalledWith("EUR", "HUF");
+    expect(billingo.getConversionRate).toHaveBeenCalledWith(
+      "EUR",
+      "HUF",
+      "2025-12-15",
+    );
     expect(billingo.createDocument).toHaveBeenCalledWith(
       expect.objectContaining({
         vendor_id: "in_123",
@@ -232,6 +236,43 @@ describe("createInvoice", () => {
     expect(billingo.createDocument).not.toHaveBeenCalled();
   });
 
+  it("skips invoices with nothing paid unless configured otherwise", async () => {
+    const invoice = makeInvoice({ amount_paid: 0 });
+    const skipped = setup(invoice);
+
+    const result = await skipped.sync.createInvoice(invoice);
+
+    expect(result).toMatchObject({ status: "skipped", reason: "zero_amount" });
+    expect(skipped.billingo.createDocument).not.toHaveBeenCalled();
+
+    const included = setup(invoice, { invoiceZeroAmounts: true });
+    await included.sync.createInvoice(invoice);
+    expect(included.billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        items: [expect.objectContaining({ unit_price: 0 })],
+      }),
+    );
+  });
+
+  it("uses the conversion rate of the fulfillment date, not today", async () => {
+    // Paid 2025-12-14 23:30 UTC, which is 2025-12-15 in Budapest.
+    const invoice = makeInvoice({
+      status_transitions: { paid_at: 1765755000 } as Stripe.Invoice.StatusTransitions,
+    });
+    const { sync, billingo } = setup(invoice);
+
+    await sync.createInvoice(invoice);
+
+    expect(billingo.getConversionRate).toHaveBeenCalledWith(
+      "EUR",
+      "HUF",
+      "2025-12-15",
+    );
+    expect(billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ fulfillment_date: "2025-12-15" }),
+    );
+  });
+
   it("uses rate 1 for HUF and handles zero-decimal currencies", async () => {
     const huf = setup(makeInvoice({ currency: "huf", amount_paid: 1000000 }));
     await huf.sync.createInvoice(
@@ -254,6 +295,88 @@ describe("createInvoice", () => {
         items: [expect.objectContaining({ unit_price: 5000 })],
       }),
     );
+  });
+});
+
+describe("invoices with Stripe-calculated tax", () => {
+  const taxed = (country: string, taxAmount: number) =>
+    makeInvoice({
+      amount_paid: 10000 + taxAmount,
+      total: 10000 + taxAmount,
+      total_excluding_tax: 10000,
+      total_taxes: [
+        { amount: taxAmount, taxable_amount: 10000 },
+      ] as Stripe.Invoice.TotalTax[],
+      customer_address: { country } as Stripe.Address,
+    });
+
+  const run = async (invoice: Stripe.Invoice) => {
+    const s = setup(invoice, {
+      vatRules: hungarianVatRegisteredRules({ oss: true }),
+    });
+    const result = await s.sync.createInvoice(invoice);
+    return { ...s, result };
+  };
+
+  it("creates the invoice for the amount paid when the rate matches", async () => {
+    const { result, billingo, onManualActionRequired } = await run(
+      taxed("HU", 2700),
+    );
+
+    expect(result.status).toBe("created");
+    expect(billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        items: [
+          expect.objectContaining({
+            unit_price: 127,
+            unit_price_type: "gross",
+            vat: "27%",
+          }),
+        ],
+      }),
+    );
+    expect(onManualActionRequired).not.toHaveBeenCalled();
+  });
+
+  it("accepts zero Stripe tax on a reverse-charge invoice", async () => {
+    const invoice = taxed("DE", 0);
+    invoice.customer_tax_ids = [
+      { type: "eu_vat", value: "DE123456789" },
+    ] as Stripe.Invoice.CustomerTaxId[];
+
+    const { onManualActionRequired } = await run(invoice);
+
+    expect(onManualActionRequired).not.toHaveBeenCalled();
+  });
+
+  it("still creates the invoice but reports a rate mismatch", async () => {
+    // OSS rule for DE is 19%, but Stripe charged 27%.
+    const invoice = taxed("DE", 2700);
+    const { result, billingo, onManualActionRequired } = await run(invoice);
+
+    expect(result.status).toBe("created");
+    expect(billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        items: [expect.objectContaining({ unit_price: 127, vat: "19%" })],
+      }),
+    );
+    expect(onManualActionRequired).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "tax_mismatch",
+        billingoDocumentId: 777,
+        amountPaid: 12700,
+        stripeTaxAmount: 2700,
+        expectedTaxAmount: 1900,
+        stripeTaxRate: 27,
+        rule: expect.objectContaining({ vat: "19%" }),
+      }),
+    );
+  });
+
+  it("allows a rounding difference of Stripe's per-line tax", async () => {
+    const { onManualActionRequired } = await run(taxed("HU", 2701));
+
+    expect(onManualActionRequired).not.toHaveBeenCalled();
   });
 });
 

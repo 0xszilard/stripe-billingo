@@ -6,6 +6,8 @@ export {
   type CreateInvoiceResult,
   type HandleEventResult,
   type ManualAction,
+  type ReversalManualAction,
+  type TaxMismatchManualAction,
   type ReversalResult,
   type StripeBillingo,
   type StripeBillingoConfig,
