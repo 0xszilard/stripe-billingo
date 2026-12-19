@@ -1,5 +1,3 @@
-[![npm](https://img.shields.io/npm/v/stripe-billingo)](https://www.npmjs.com/package/stripe-billingo)
-
 # stripe-billingo
 
 Creates [Billingo](https://www.billingo.hu) invoices from paid Stripe invoices. When everything paid on an invoice is refunded, or a dispute over it is lost, it cancels (storno) the Billingo invoice.
