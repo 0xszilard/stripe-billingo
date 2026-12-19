@@ -1,6 +1,6 @@
 {
   "name": "stripe-billingo",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Create Billingo invoices from paid Stripe invoices, and cancel them on full refunds and lost disputes.",
   "keywords": [
     "stripe",
