@@ -1,11 +1,14 @@
+[![npm](https://img.shields.io/npm/v/stripe-billingo)](https://www.npmjs.com/package/stripe-billingo)
+
 # stripe-billingo
 
-Creates [Billingo](https://www.billingo.hu) invoices from paid Stripe invoices. When a whole charge is refunded or a dispute over it is lost, it cancels (storno) the Billingo invoice.
+Creates [Billingo](https://www.billingo.hu) invoices from paid Stripe invoices. When everything paid on an invoice is refunded, or a dispute over it is lost, it cancels (storno) the Billingo invoice.
 
 - `invoice.paid`: creates the Billingo partner and invoice, with VAT treatment picked by the customer's country and tax ID. Presets cover subject-exempt sellers and VAT-registered sellers, with or without OSS.
-- Full refund or lost dispute: cancels the Billingo invoice.
+- Full refund or lost dispute: cancels the Billingo invoice. A refund that fails afterwards is reported, since a storno cannot be undone.
 - Partial refund or partially lost dispute: calls your `onManualActionRequired` callback, because a modifier invoice needs a person.
 - Stripe-calculated tax that does not match your VAT rule: creates the invoice for the amount Stripe charged and calls `onManualActionRequired` so a person can check it.
+- With `sendEmail: true`, Billingo emails the invoice and the storno document to the customer.
 
 No runtime dependencies. `stripe` (v18 or later) is a peer dependency. Billingo API v3 is called with `fetch`, so it runs on Node 18+, Bun, Deno and edge runtimes.
 
@@ -64,7 +67,9 @@ export async function POST(req: Request) {
 }
 ```
 
-Subscribe the endpoint to the events in `HANDLED_EVENTS`: `invoice.paid`, `refund.created`, `refund.updated` and `charge.dispute.closed`. Other events return `{ status: "ignored" }`.
+Subscribe the endpoint to the events in `HANDLED_EVENTS`: `invoice.paid`, `refund.created`, `refund.updated`, `refund.failed` and `charge.dispute.closed`. Other events return `{ status: "ignored" }`.
+
+Both `refund.created` and `refund.updated` are needed. Most card refunds are `succeeded` when created and never change status, so `refund.created` is their only event. Other refunds start `pending` and succeed or fail later, in a `refund.updated`. A refund can also look succeeded and fail minutes later, which sends `refund.failed`.
 
 If `handleEvent` throws, return a non-2xx status so Stripe retries the event.
 
@@ -89,15 +94,54 @@ Every method returns a result object with a `status`: `created`, `exists`, `canc
 | `blockId` | yes | | Billingo invoice block ID, or `(invoice) => number`. |
 | `itemName` | yes | | Line item name, or `(invoice) => string`. |
 | `vatRules` | yes | | `({ country, invoice }) => VatRule`. See below. |
-| `onManualActionRequired` | yes | | Called for partial refunds, partially lost disputes and Stripe tax that does not match the VAT rule. Check `action.kind`. |
+| `onManualActionRequired` | yes | | Called when something needs a person. Check `action.kind`. See [Manual actions](#manual-actions). |
+| `sendEmail` | no | `false` | Email new invoices and storno documents to the customer through Billingo, at the Stripe invoice's customer email. |
 | `shouldInvoice` | no | all invoices | `(invoice) => boolean`. Return `false` to leave an invoice out, for example one issued by another legal entity. Applied to refunds and disputes too. |
 | `invoiceZeroAmounts` | no | `false` | Also invoice paid invoices with an `amount_paid` of 0, such as a trial's first invoice or one covered by a 100% coupon. By default they are skipped with reason `zero_amount`. |
 | `unit` | no | `"db"` | Line item unit. |
 | `language` | no | `"hu"` | Invoice language. |
-| `paymentMethod` | no | `"online_bankcard"` | Billingo payment method. |
+| `paymentMethods` | no | `DEFAULT_PAYMENT_METHODS` | Billingo payment method by Stripe payment method type, merged over the defaults. See [Payment methods](#payment-methods). |
+| `paymentMethod` | no | `"online_bankcard"` | Fallback for Stripe payment method types without a mapping, and for invoices paid outside Stripe. |
 | `defaultCountry` | no | `"HU"` | Used when the invoice has no customer address. |
 | `timeZone` | no | `"Europe/Budapest"` | Time zone for fulfillment and due dates. |
 | `cancellationReason` | no | `"Vásárlástól való elállás / <reason>"` | `({ kind, reason }) => string`. |
+
+## Manual actions
+
+`onManualActionRequired` receives an action with one of these kinds:
+
+| `kind` | When | What to do |
+| --- | --- | --- |
+| `partial_refund`, `partial_dispute` | Less than the amount paid on the invoice was refunded or lost in a dispute. This includes fully refunding one of several payments on an invoice. | Issue a modifier invoice in Billingo. |
+| `no_billingo_document` | Everything paid was refunded or lost, but no Billingo invoice exists for the Stripe invoice, for example because it was paid before this integration ran. | Nothing to cancel. If a Billingo invoice is created for it later, cancel it yourself. |
+| `tax_mismatch` | Stripe's tax does not match the VAT rule. See [Invoices with Stripe-calculated tax](#invoices-with-stripe-calculated-tax). | Check the rule and the invoice. |
+| `refund_failed` | A refund failed after the library acted on it. `previousAction` says what it did: `cancelled`, `partial_refund` or `no_billingo_document`. | For `cancelled`, issue a new invoice: a storno cannot be undone. For `partial_refund`, reverse the modifier invoice if you issued one. |
+| `email_not_sent` | With `sendEmail`, the invoice (`document: "invoice"`) or storno (`document: "cancellation"`) was created but could not be emailed. `error` says why, for example a Billingo error or no customer email. | Send it from Billingo. |
+
+Reversal actions carry `amountPaid` and `amountReversed` in minor units, and the `refund` or `dispute`.
+
+Each refund or dispute is reported once. After `onManualActionRequired` returns, the library writes the reported kind to the refund's or dispute's metadata and checks it before reporting again, so a redelivered event returns `{ status: "skipped", reason: "already_reported" }`. If the callback throws, nothing is written and the retried event reports again. A failed email is reported, not thrown: the document already exists, so a retried webhook would not send it again.
+
+## Payment methods
+
+The Billingo payment method comes from how the Stripe invoice was paid: the charge's `payment_method_details.type`, mapped through `DEFAULT_PAYMENT_METHODS`:
+
+| Stripe type | Billingo |
+| --- | --- |
+| `card` (including Apple Pay and Google Pay), `link` | `online_bankcard` |
+| `card_present`, `interac_present` | `bankcard` |
+| `paypal` | `paypal` |
+| `customer_balance` (bank transfer), `sepa_debit`, `bacs_debit`, `us_bank_account`, `acss_debit`, `au_becs_debit` | `wire_transfer` |
+
+Other types, and invoices paid outside Stripe, use `paymentMethod` (default `online_bankcard`). Add or change mappings with `paymentMethods`:
+
+```ts
+paymentMethods: { klarna: "aruhitel", sepa_debit: "levonas" },
+```
+
+## Dates
+
+The fulfillment date is the day the Stripe invoice was paid, in `timeZone`. Billingo issues the document on the day it is created. The due date is the issue date, or Stripe's due date when that is later, so it is never before the issue date, even when a webhook is retried days later.
 
 ## VAT rules
 
@@ -206,6 +250,9 @@ IDs are stored in Stripe metadata:
 | `billingoCancellationId` | invoice | Billingo storno document ID |
 | `billingoPartnerId` | customer | Billingo partner ID |
 | `billingoPartnerTaxCode` | customer | Tax number the Billingo partner was created with |
+| `billingoCancelledBy` | invoice | ID of the refund or dispute that cancelled the Billingo invoice |
+| `billingoReportedAction` | refund, dispute | Manual action kind reported for it |
+| `billingoFailureReported` | refund | Set once the refund's failure was reported |
 
 The Stripe invoice ID is also sent to Billingo as `vendor_id`. Before creating an invoice, the library checks both, so a retried webhook does not create a second Billingo invoice, even when an earlier attempt created the document but failed to write its ID back to Stripe.
 
@@ -213,10 +260,10 @@ Two deliveries of the same event processed at the same moment can still race. If
 
 ## Limitations
 
-- One line item per invoice, priced at the invoice's `amount_paid` as a net amount.
+- One line item per invoice, priced at the invoice's `amount_paid` as a gross amount, VAT included.
 - The Billingo partner's tax number comes from the invoice's customer tax IDs. A `hu_tin` makes the partner `HAS_TAX_NUMBER`. Any other tax ID, preferring `eu_vat`, makes it `FOREIGN`. Without one, the partner is `NO_TAX_NUMBER`. A Hungarian business needs a `hu_tin` tax ID in Stripe, since an `HU` EU VAT number alone is not its domestic tax number.
 - The Billingo partner is created once per Stripe customer and reused. When the customer's tax ID changes, a new partner is created. Later address changes in Stripe are not copied to Billingo.
-- A refund cancels the invoice only when that single refund covers the whole charge. Several partial refunds that add up to the full amount each trigger `onManualActionRequired`.
+- A refund cancels the invoice only when that single refund covers everything paid on the invoice. Several partial refunds that add up to the full amount each trigger `onManualActionRequired`.
 - The conversion rate to HUF is Billingo's rate on the fulfillment date, the day the Stripe invoice was paid in `timeZone`.
 
 ## Development

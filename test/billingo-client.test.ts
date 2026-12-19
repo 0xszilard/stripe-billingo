@@ -35,6 +35,18 @@ describe("BillingoClient", () => {
     );
   });
 
+  it("sends a document to the given emails", async () => {
+    const fetch = mockFetch(200, { emails: ["a@example.com"] });
+    const client = new BillingoClient({ apiKey: "key", fetch });
+
+    await client.sendDocument(777, ["a@example.com"]);
+
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(String(url)).toBe("https://api.billingo.hu/v3/documents/777/send");
+    expect(init?.method).toBe("POST");
+    expect(init?.body).toBe(JSON.stringify({ emails: ["a@example.com"] }));
+  });
+
   it("returns null for an unknown vendor ID", async () => {
     const client = new BillingoClient({
       apiKey: "key",

@@ -15,6 +15,15 @@ export const METADATA_KEYS = {
   documentId: "billingoDocumentId",
   /** On the Stripe invoice: ID of the Billingo cancellation (storno) document. */
   cancellationId: "billingoCancellationId",
+  /** On the Stripe invoice: ID of the refund or dispute that cancelled the Billingo invoice. */
+  cancelledBy: "billingoCancelledBy",
+  /**
+   * On a Stripe refund or dispute: the manual action kind reported for it,
+   * so a redelivered event does not report it again.
+   */
+  reportedAction: "billingoReportedAction",
+  /** On a Stripe refund: set once the refund's failure was reported. */
+  failureReported: "billingoFailureReported",
   /** On the Stripe customer: ID of the Billingo partner. */
   partnerId: "billingoPartnerId",
   /**
@@ -52,11 +61,28 @@ export function partnerTaxInfo(
 
 type Resolvable<T> = T | ((invoice: Stripe.Invoice) => T | Promise<T>);
 
-export type ManualAction = ReversalManualAction | TaxMismatchManualAction;
+export type ManualAction =
+  | ReversalManualAction
+  | RefundFailedManualAction
+  | TaxMismatchManualAction
+  | EmailNotSentManualAction;
 
-/** A partial refund or partially lost dispute that needs a modifier invoice. */
+type ReversalSource =
+  | { kind: "refund"; object: Stripe.Refund }
+  | { kind: "dispute"; object: Stripe.Dispute };
+
+/**
+ * A refund or lost dispute that was not applied to Billingo automatically.
+ *
+ * - `partial_refund`, `partial_dispute`: less than the amount paid on the
+ *   invoice was reversed. Issue a modifier invoice.
+ * - `no_billingo_document`: the whole amount was reversed, but no Billingo
+ *   invoice exists for the Stripe invoice, for example because it was paid
+ *   before this integration ran. If a Billingo invoice is created for it
+ *   later, cancel it yourself.
+ */
 export interface ReversalManualAction {
-  kind: "partial_refund" | "partial_dispute";
+  kind: "partial_refund" | "partial_dispute" | "no_billingo_document";
   /** The Stripe invoice the reversed payment belongs to. */
   invoice: Stripe.Invoice;
   /** The Billingo invoice that needs a modifier document, if one was found. */
@@ -99,6 +125,46 @@ export interface TaxMismatchManualAction {
 }
 
 /**
+ * A refund failed after this library acted on it. The customer kept the
+ * money, so the Billingo side needs undoing by hand.
+ *
+ * - `previousAction: "cancelled"`: the Billingo invoice was cancelled. A
+ *   storno cannot be undone: issue a new invoice.
+ * - `previousAction: "partial_refund"`: a partial refund was reported. If
+ *   a modifier invoice was issued for it, reverse it.
+ * - `previousAction: "no_billingo_document"`: a full refund was reported
+ *   for an invoice with no Billingo invoice. Invoice it if it needs one.
+ */
+export interface RefundFailedManualAction {
+  kind: "refund_failed";
+  invoice: Stripe.Invoice;
+  refund: Stripe.Refund;
+  previousAction: "cancelled" | "partial_refund" | "no_billingo_document";
+  /** The Billingo invoice, if one exists. */
+  billingoDocumentId: number | null;
+  /** The storno document, when previousAction is "cancelled". */
+  billingoCancellationId: number | null;
+  /** The request options used for Stripe calls, e.g. a connected account. */
+  requestOptions?: Stripe.RequestOptions;
+}
+
+/**
+ * With `sendEmail`, a Billingo invoice or storno document was created but
+ * could not be emailed to the customer. Send it from Billingo yourself.
+ */
+export interface EmailNotSentManualAction {
+  kind: "email_not_sent";
+  invoice: Stripe.Invoice;
+  /** The Billingo document that was not sent, or null if Billingo returned none. */
+  billingoDocumentId: number | null;
+  document: "invoice" | "cancellation";
+  /** Why sending failed, e.g. a BillingoApiError or a missing email address. */
+  error: unknown;
+  /** The request options used for Stripe calls, e.g. a connected account. */
+  requestOptions?: Stripe.RequestOptions;
+}
+
+/**
  * Compares the tax Stripe calculated with the VAT rule's rate. Returns
  * null when they agree, or when Stripe calculated no tax on the invoice.
  */
@@ -132,11 +198,17 @@ export interface StripeBillingoConfig {
   /** Name of the single line item on the Billingo invoice. */
   itemName: Resolvable<string>;
   /**
-   * Called when a partial refund or a partially lost dispute needs a
-   * modifier invoice, which this library does not create, and when the tax
-   * Stripe calculated does not match the VAT rule.
+   * Called when something needs a person: a partial refund or a partially
+   * lost dispute that needs a modifier invoice, a full reversal with no
+   * Billingo invoice to cancel, tax Stripe calculated that does not match
+   * the VAT rule, and an email that could not be sent. Check `action.kind`.
    */
   onManualActionRequired: (action: ManualAction) => void | Promise<void>;
+  /**
+   * Email new Billingo invoices and storno documents to the customer
+   * through Billingo, at the invoice's customer email. Default false.
+   */
+  sendEmail?: boolean;
   /**
    * Return false to leave an invoice out of Billingo, for example invoices
    * issued by another legal entity. Also applied to refunds and disputes.
@@ -152,7 +224,15 @@ export interface StripeBillingoConfig {
   unit?: string;
   /** Invoice language. Default "hu". */
   language?: BillingoLanguage;
-  /** Default "online_bankcard". */
+  /**
+   * Billingo payment method by Stripe payment method type, e.g.
+   * `{ klarna: "aruhitel" }`. Merged over DEFAULT_PAYMENT_METHODS.
+   */
+  paymentMethods?: Partial<Record<string, BillingoPaymentMethod>>;
+  /**
+   * Used when the Stripe payment method type has no mapping, or the
+   * invoice was paid outside Stripe. Default "online_bankcard".
+   */
   paymentMethod?: BillingoPaymentMethod;
   /** Used when the invoice has no customer address. Default "HU". */
   defaultCountry?: string;
@@ -181,7 +261,11 @@ export type ReversalResult =
         | "no_payment_intent"
         | "no_invoice"
         | "filtered"
-        | "already_cancelled";
+        | "already_cancelled"
+        /** A manual action for this refund or dispute was already reported. */
+        | "already_reported"
+        /** A failed refund this library had not acted on. */
+        | "not_handled";
     };
 
 export type HandleEventResult =
@@ -194,8 +278,30 @@ export const HANDLED_EVENTS = [
   "invoice.paid",
   "refund.created",
   "refund.updated",
+  "refund.failed",
   "charge.dispute.closed",
 ] as const;
+
+/**
+ * Billingo payment method by Stripe payment method type (the charge's
+ * `payment_method_details.type`). Types not listed here use the
+ * `paymentMethod` option. Card wallets such as Apple Pay are `card`.
+ */
+export const DEFAULT_PAYMENT_METHODS: Readonly<
+  Record<string, BillingoPaymentMethod>
+> = {
+  card: "online_bankcard",
+  link: "online_bankcard",
+  card_present: "bankcard",
+  interac_present: "bankcard",
+  paypal: "paypal",
+  customer_balance: "wire_transfer",
+  sepa_debit: "wire_transfer",
+  bacs_debit: "wire_transfer",
+  us_bank_account: "wire_transfer",
+  acss_debit: "wire_transfer",
+  au_becs_debit: "wire_transfer",
+};
 
 const defaultCancellationReason = ({ reason }: { reason: string | null }) =>
   reason ? `Vásárlástól való elállás / ${reason}` : "Vásárlástól való elállás";
@@ -210,12 +316,19 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
   const unit = config.unit ?? "db";
   const language = config.language ?? "hu";
   const paymentMethod = config.paymentMethod ?? "online_bankcard";
+  const paymentMethods: Partial<Record<string, BillingoPaymentMethod>> = {
+    ...DEFAULT_PAYMENT_METHODS,
+    ...config.paymentMethods,
+  };
   const defaultCountry = config.defaultCountry ?? "HU";
   const timeZone = config.timeZone ?? "Europe/Budapest";
   const cancellationReason =
     config.cancellationReason ?? defaultCancellationReason;
   const shouldInvoice = config.shouldInvoice ?? (() => true);
   const invoiceZeroAmounts = config.invoiceZeroAmounts ?? false;
+  const sendEmail = config.sendEmail ?? false;
+  if (sendEmail && !billingo.sendDocument)
+    throw new Error("sendEmail needs a BillingoApi with sendDocument");
 
   const resolve = async <T>(value: Resolvable<T>, invoice: Stripe.Invoice) =>
     typeof value === "function"
@@ -289,6 +402,71 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
     return partner.id;
   }
 
+  /**
+   * With sendEmail, emails a Billingo document to the invoice's customer.
+   * A failure is reported, not thrown: the document already exists, and a
+   * retried webhook would not send it again.
+   */
+  async function emailDocument(
+    invoice: Stripe.Invoice,
+    documentId: number | undefined,
+    document: EmailNotSentManualAction["document"],
+    options?: Stripe.RequestOptions,
+  ) {
+    if (!sendEmail) return;
+    try {
+      if (!documentId)
+        throw new Error(`Billingo returned the ${document} without ID`);
+      const email =
+        invoice.customer_email ?? (await getCustomer(invoice, options)).email;
+      if (!email)
+        throw new Error(`Stripe invoice ${invoice.id} has no customer email`);
+      await billingo.sendDocument!(documentId, [email]);
+    } catch (error) {
+      await config.onManualActionRequired({
+        kind: "email_not_sent",
+        invoice,
+        billingoDocumentId: documentId ?? null,
+        document,
+        error,
+        requestOptions: options,
+      });
+    }
+  }
+
+  /**
+   * The Billingo payment method for how the invoice was paid in Stripe, or
+   * the paymentMethod fallback.
+   */
+  async function getPaymentMethod(
+    invoice: Stripe.Invoice,
+    options?: Stripe.RequestOptions,
+  ): Promise<BillingoPaymentMethod> {
+    const payments = await stripe.invoicePayments.list(
+      {
+        invoice: invoiceId(invoice),
+        status: "paid",
+        expand: [
+          "data.payment.payment_intent.latest_charge",
+          "data.payment.charge",
+        ],
+      },
+      options,
+    );
+    for (const { payment } of payments.data) {
+      const intent = payment.payment_intent;
+      const charge =
+        payment.charge ??
+        (intent && typeof intent !== "string" ? intent.latest_charge : null);
+      const type =
+        charge && typeof charge !== "string"
+          ? charge.payment_method_details?.type
+          : undefined;
+      if (type) return paymentMethods[type] ?? paymentMethod;
+    }
+    return paymentMethod;
+  }
+
   /** The rate on the fulfillment date, which the VAT in HUF is converted at. */
   async function getConversionRate(currency: string, date: string) {
     if (currency === "HUF") return 1;
@@ -345,13 +523,23 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
       timeZone,
     );
 
-    const [partnerId, rule, blockId, itemName, conversionRate] =
+    // Billingo issues the document today. The invoice is already paid, so
+    // the due date is today unless Stripe's due date is later; never
+    // earlier than the issue date, which a retry days later would give.
+    const issueDate = formatDate(Date.now() / 1000, timeZone);
+    const stripeDueDate = invoice.due_date
+      ? formatDate(invoice.due_date, timeZone)
+      : issueDate;
+    const dueDate = stripeDueDate > issueDate ? stripeDueDate : issueDate;
+
+    const [partnerId, rule, blockId, itemName, conversionRate, method] =
       await Promise.all([
         getOrCreatePartner(invoice, options),
         config.vatRules({ country, invoice }),
         resolve(config.blockId, invoice),
         resolve(config.itemName, invoice),
         getConversionRate(currency, fulfillmentDate),
+        getPaymentMethod(invoice, options),
       ]);
 
     const document = await billingo.createDocument({
@@ -360,8 +548,8 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
       block_id: blockId,
       type: "invoice",
       fulfillment_date: fulfillmentDate,
-      due_date: formatDate(invoice.due_date ?? invoice.created, timeZone),
-      payment_method: paymentMethod,
+      due_date: dueDate,
+      payment_method: method,
       language,
       currency,
       conversion_rate: conversionRate,
@@ -401,6 +589,8 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
       options,
     );
 
+    await emailDocument(invoice, document.id, "invoice", options);
+
     // Invoices with Stripe-calculated tax keep the amount Stripe charged.
     // A rate that disagrees with the rule is reported, not corrected.
     const mismatch = findTaxMismatch(invoice, rule);
@@ -419,26 +609,11 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
     return { status: "created", documentId: document.id, document, invoice };
   }
 
-  async function reverse(
-    input: {
-      kind: "refund" | "dispute";
-      paymentIntent: string | { id: string } | null;
-      charge: string | { id: string } | null;
-      amount: number;
-      currency: string;
-      reason: string | null;
-      refund?: Stripe.Refund;
-      dispute?: Stripe.Dispute;
-    },
+  /** The Stripe invoice a PaymentIntent paid, or null. */
+  async function findInvoice(
+    paymentIntentId: string,
     options?: Stripe.RequestOptions,
-  ): Promise<ReversalResult> {
-    const paymentIntentId = idOf(input.paymentIntent);
-    if (!paymentIntentId)
-      return { status: "skipped", reason: "no_payment_intent" };
-
-    const chargeId = idOf(input.charge);
-    if (!chargeId) throw new Error(`Stripe ${input.kind} has no charge`);
-
+  ): Promise<Stripe.Invoice | null> {
     const payments = await stripe.invoicePayments.list(
       {
         payment: { type: "payment_intent", payment_intent: paymentIntentId },
@@ -447,11 +622,45 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
       options,
     );
     const ref = payments.data[0]?.invoice;
-    const invoice =
-      ref && typeof ref !== "string" && !ref.deleted
-        ? (ref as Stripe.Invoice)
-        : null;
+    return ref && typeof ref !== "string" && !ref.deleted
+      ? (ref as Stripe.Invoice)
+      : null;
+  }
 
+  /**
+   * Re-reads a refund or dispute. An event carries the object as it was
+   * when the event was created, so a redelivered event lacks metadata
+   * written while handling it the first time.
+   */
+  function retrieveSource(
+    source: ReversalSource,
+    options?: Stripe.RequestOptions,
+  ): Promise<{ metadata: Stripe.Metadata | null }> {
+    return source.kind === "refund"
+      ? stripe.refunds.retrieve(source.object.id, undefined, options)
+      : stripe.disputes.retrieve(source.object.id, undefined, options);
+  }
+
+  async function updateSourceMetadata(
+    source: ReversalSource,
+    metadata: Stripe.MetadataParam,
+    options?: Stripe.RequestOptions,
+  ) {
+    if (source.kind === "refund")
+      await stripe.refunds.update(source.object.id, { metadata }, options);
+    else await stripe.disputes.update(source.object.id, { metadata }, options);
+  }
+
+  async function reverse(
+    source: ReversalSource,
+    options?: Stripe.RequestOptions,
+  ): Promise<ReversalResult> {
+    const { object } = source;
+    const paymentIntentId = idOf(object.payment_intent);
+    if (!paymentIntentId)
+      return { status: "skipped", reason: "no_payment_intent" };
+
+    const invoice = await findInvoice(paymentIntentId, options);
     if (!invoice) return { status: "skipped", reason: "no_invoice" };
     if (!(await shouldInvoice(invoice)))
       return { status: "skipped", reason: "filtered" };
@@ -464,72 +673,135 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
       (await billingo.getDocumentByVendorId(id))?.id ??
       null;
 
-    const charge = await stripe.charges.retrieve(chargeId, undefined, options);
+    // Reports once per refund or dispute: the kind is written to its
+    // metadata after the callback returns, and checked before calling it.
+    const report = async (
+      kind: ReversalManualAction["kind"],
+    ): Promise<ReversalResult> => {
+      const current = await retrieveSource(source, options);
+      if (current.metadata?.[METADATA_KEYS.reportedAction])
+        return { status: "skipped", reason: "already_reported" };
 
-    // A single reversal of the whole charge cancels the invoice. Anything
-    // smaller needs a modifier invoice, which a person issues.
-    if (input.amount === charge.amount) {
-      if (!documentId)
-        throw new Error(`No Billingo document found for Stripe invoice ${id}`);
-
-      const cancellation = await billingo.cancelDocument(documentId, {
-        cancellation_reason: cancellationReason({
-          kind: input.kind,
-          reason: input.reason,
-        }),
+      await config.onManualActionRequired({
+        kind,
+        invoice,
+        billingoDocumentId: documentId,
+        amountPaid: invoice.amount_paid,
+        amountReversed: object.amount,
+        currency: object.currency,
+        ...(source.kind === "refund"
+          ? { refund: source.object }
+          : { dispute: source.object }),
+        requestOptions: options,
       });
-
-      await stripe.invoices.update(
-        id,
-        {
-          metadata: {
-            [METADATA_KEYS.cancellationId]: String(cancellation.id ?? documentId),
-          },
-        },
+      await updateSourceMetadata(
+        source,
+        { [METADATA_KEYS.reportedAction]: kind },
         options,
       );
+      return { status: "manual_action_required", documentId, invoice };
+    };
 
-      return { status: "cancelled", documentId, cancellation, invoice };
-    }
+    // A single reversal of everything paid on the invoice cancels it.
+    // Comparing with the charge instead would cancel an invoice paid in
+    // several payments when only one of them is reversed. Anything smaller
+    // needs a modifier invoice, which a person issues.
+    if (object.amount !== invoice.amount_paid)
+      return report(
+        source.kind === "refund" ? "partial_refund" : "partial_dispute",
+      );
+    if (!documentId) return report("no_billingo_document");
 
+    const cancellation = await billingo.cancelDocument(documentId, {
+      cancellation_reason: cancellationReason({
+        kind: source.kind,
+        reason: object.reason,
+      }),
+    });
+
+    await stripe.invoices.update(
+      id,
+      {
+        metadata: {
+          [METADATA_KEYS.cancellationId]: String(cancellation.id ?? documentId),
+          [METADATA_KEYS.cancelledBy]: object.id,
+        },
+      },
+      options,
+    );
+
+    await emailDocument(invoice, cancellation.id, "cancellation", options);
+
+    return { status: "cancelled", documentId, cancellation, invoice };
+  }
+
+  /**
+   * Reports a refund that failed after this library cancelled the Billingo
+   * invoice for it or reported it. A storno cannot be undone, so a person
+   * re-issues the invoice. Reports each refund once.
+   */
+  async function handleRefundFailed(
+    refund: Stripe.Refund,
+    options?: Stripe.RequestOptions,
+  ): Promise<ReversalResult> {
+    const current = await stripe.refunds.retrieve(refund.id, undefined, options);
+    if (current.metadata?.[METADATA_KEYS.failureReported])
+      return { status: "skipped", reason: "already_reported" };
+
+    const paymentIntentId = idOf(refund.payment_intent);
+    if (!paymentIntentId)
+      return { status: "skipped", reason: "no_payment_intent" };
+    const invoice = await findInvoice(paymentIntentId, options);
+    if (!invoice) return { status: "skipped", reason: "no_invoice" };
+
+    const cancelled =
+      invoice.metadata?.[METADATA_KEYS.cancelledBy] === refund.id;
+    const reported = current.metadata?.[METADATA_KEYS.reportedAction];
+    const previousAction: RefundFailedManualAction["previousAction"] | null =
+      cancelled
+        ? "cancelled"
+        : reported === "partial_refund" || reported === "no_billingo_document"
+          ? reported
+          : null;
+    if (!previousAction) return { status: "skipped", reason: "not_handled" };
+
+    const documentId = parseId(invoice.metadata?.[METADATA_KEYS.documentId]);
     await config.onManualActionRequired({
-      kind: input.kind === "refund" ? "partial_refund" : "partial_dispute",
+      kind: "refund_failed",
       invoice,
+      refund: current,
+      previousAction,
       billingoDocumentId: documentId,
-      amountPaid: invoice.amount_paid,
-      amountReversed: input.amount,
-      currency: input.currency,
-      refund: input.refund,
-      dispute: input.dispute,
+      billingoCancellationId: cancelled
+        ? parseId(invoice.metadata?.[METADATA_KEYS.cancellationId])
+        : null,
       requestOptions: options,
     });
+    await stripe.refunds.update(
+      refund.id,
+      { metadata: { [METADATA_KEYS.failureReported]: "true" } },
+      options,
+    );
 
     return { status: "manual_action_required", documentId, invoice };
   }
 
-  /** Cancels the Billingo invoice on a full refund, or reports a partial one. */
+  /**
+   * Cancels the Billingo invoice on a full refund, or reports a partial one.
+   * A refund that fails afterwards is reported.
+   */
   async function handleRefund(
     refund: Stripe.Refund,
     options?: Stripe.RequestOptions,
   ): Promise<ReversalResult> {
+    if (refund.status === "failed") return handleRefundFailed(refund, options);
     if (refund.status !== "succeeded")
       return { status: "skipped", reason: "not_succeeded" };
 
-    return reverse(
-      {
-        kind: "refund",
-        paymentIntent: refund.payment_intent,
-        charge: refund.charge,
-        amount: refund.amount,
-        currency: refund.currency,
-        reason: refund.reason,
-        refund,
-      },
-      options,
-    );
+    return reverse({ kind: "refund", object: refund }, options);
   }
 
-  /** Cancels the Billingo invoice when a dispute over the whole charge is lost. */
+  /** Cancels the Billingo invoice when a dispute over the whole amount paid is lost. */
   async function handleDisputeClosed(
     dispute: Stripe.Dispute,
     options?: Stripe.RequestOptions,
@@ -537,18 +809,7 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
     if (dispute.status !== "lost")
       return { status: "skipped", reason: "not_lost" };
 
-    return reverse(
-      {
-        kind: "dispute",
-        paymentIntent: dispute.payment_intent,
-        charge: dispute.charge,
-        amount: dispute.amount,
-        currency: dispute.currency,
-        reason: dispute.reason,
-        dispute,
-      },
-      options,
-    );
+    return reverse({ kind: "dispute", object: dispute }, options);
   }
 
   /**
@@ -567,11 +828,12 @@ export function createStripeBillingo(config: StripeBillingoConfig) {
         return createInvoice(invoiceId(event.data.object), options);
 
       case "refund.created":
+      case "refund.failed":
         return handleRefund(event.data.object, options);
 
       case "refund.updated": {
-        // A refund created as pending succeeds later. Act only on the update
-        // that changed its status, so each refund is handled once.
+        // A refund created as pending succeeds or fails later. Act only on
+        // the update that changed its status, not on metadata changes.
         if (!("status" in (event.data.previous_attributes ?? {})))
           return { status: "ignored" };
         return handleRefund(event.data.object, options);

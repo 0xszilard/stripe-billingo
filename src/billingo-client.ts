@@ -17,6 +17,12 @@ export interface BillingoApi {
   ): Promise<BillingoDocument>;
   /** Returns how many units of `to` one unit of `from` is worth. */
   getConversionRate(from: string, to: string, date?: string): Promise<number>;
+  /**
+   * Emails a document to the given addresses. Optional, so custom
+   * implementations written before it existed still work; required for
+   * `sendEmail`.
+   */
+  sendDocument?(id: number, emails: string[]): Promise<void>;
 }
 
 export class BillingoApiError extends Error {
@@ -84,6 +90,10 @@ export class BillingoClient implements BillingoApi {
     return this.request<BillingoDocument>("POST", `/documents/${id}/cancel`, {
       body: body ?? {},
     });
+  }
+
+  async sendDocument(id: number, emails: string[]) {
+    await this.request("POST", `/documents/${id}/send`, { body: { emails } });
   }
 
   async getConversionRate(from: string, to: string, date?: string) {

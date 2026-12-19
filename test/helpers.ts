@@ -37,8 +37,24 @@ export function makeInvoice(overrides: Partial<Stripe.Invoice> = {}) {
   } as unknown as Stripe.Invoice;
 }
 
-export function makeStripe(invoice: Stripe.Invoice, chargeAmount = 12900) {
+/**
+ * Stripe mock. invoicePayments.list returns one paid payment of the given
+ * payment method type, linked to the invoice. Refunds and disputes are
+ * retrieved with the metadata in `sourceMetadata`.
+ */
+export function makeStripe(
+  invoice: Stripe.Invoice,
+  { paymentMethodType = "card", sourceMetadata = {} } = {},
+) {
   const stripe = {
+    refunds: {
+      retrieve: vi.fn(async (id: string) => ({ id, metadata: sourceMetadata })),
+      update: vi.fn(async () => ({})),
+    },
+    disputes: {
+      retrieve: vi.fn(async (id: string) => ({ id, metadata: sourceMetadata })),
+      update: vi.fn(async () => ({})),
+    },
     invoices: {
       retrieve: vi.fn(async () => invoice),
       update: vi.fn(async () => invoice),
@@ -47,18 +63,32 @@ export function makeStripe(invoice: Stripe.Invoice, chargeAmount = 12900) {
       retrieve: vi.fn(async () => invoice.customer),
       update: vi.fn(async () => ({})),
     },
-    charges: {
-      retrieve: vi.fn(async () => ({ id: "ch_123", amount: chargeAmount })),
-    },
     invoicePayments: {
-      list: vi.fn(async () => ({ data: [{ invoice }] })),
+      list: vi.fn(async () => ({
+        data: [
+          {
+            invoice,
+            status: "paid",
+            payment: {
+              type: "payment_intent",
+              payment_intent: {
+                id: "pi_1",
+                latest_charge: {
+                  id: "ch_123",
+                  payment_method_details: { type: paymentMethodType },
+                },
+              },
+            },
+          },
+        ],
+      })),
     },
   };
   return stripe as typeof stripe & Stripe;
 }
 
-export function makeBillingo(): BillingoApi & {
-  [K in keyof BillingoApi]: ReturnType<typeof vi.fn>;
+export function makeBillingo(): Required<BillingoApi> & {
+  [K in keyof BillingoApi]-?: ReturnType<typeof vi.fn>;
 } {
   return {
     createPartner: vi.fn(async () => ({ id: 555 })),
@@ -66,5 +96,6 @@ export function makeBillingo(): BillingoApi & {
     getDocumentByVendorId: vi.fn(async () => null),
     cancelDocument: vi.fn(async () => ({ id: 888 })),
     getConversionRate: vi.fn(async () => 390.5),
+    sendDocument: vi.fn(async () => {}),
   };
 }

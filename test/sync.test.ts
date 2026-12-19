@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Stripe from "stripe";
 import {
   createStripeBillingo,
@@ -7,12 +7,21 @@ import {
 } from "../src";
 import { makeBillingo, makeInvoice, makeStripe } from "./helpers";
 
+// Billingo issues documents today: fix today at the test invoices' paid date.
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2025-12-15T13:00:00Z"));
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 function setup(
   invoice = makeInvoice(),
   extra: Partial<Parameters<typeof createStripeBillingo>[0]> = {},
-  chargeAmount?: number,
+  stripeOptions: Parameters<typeof makeStripe>[1] = {},
 ) {
-  const stripe = makeStripe(invoice, chargeAmount);
+  const stripe = makeStripe(invoice, stripeOptions);
   const billingo = makeBillingo();
   const onManualActionRequired = vi.fn();
   const sync = createStripeBillingo({
@@ -254,6 +263,112 @@ describe("createInvoice", () => {
     );
   });
 
+  it("maps the Stripe payment method to the Billingo one", async () => {
+    const cases: [string, Record<string, string>, string][] = [
+      ["card", {}, "online_bankcard"],
+      ["paypal", {}, "paypal"],
+      ["sepa_debit", {}, "wire_transfer"],
+      ["klarna", {}, "online_bankcard"], // unmapped: falls back
+      ["klarna", { klarna: "aruhitel" }, "aruhitel"],
+    ];
+    for (const [type, paymentMethods, expected] of cases) {
+      const { sync, billingo } = setup(
+        makeInvoice(),
+        { paymentMethods: paymentMethods as never },
+        { paymentMethodType: type },
+      );
+
+      await sync.createInvoice(makeInvoice());
+
+      expect(billingo.createDocument).toHaveBeenCalledWith(
+        expect.objectContaining({ payment_method: expected }),
+      );
+    }
+  });
+
+  it("uses the paymentMethod fallback when no Stripe payment is found", async () => {
+    const { sync, stripe, billingo } = setup(makeInvoice(), {
+      paymentMethod: "wire_transfer",
+    });
+    stripe.invoicePayments.list.mockResolvedValueOnce({ data: [] } as never);
+
+    await sync.createInvoice(makeInvoice());
+
+    expect(billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ payment_method: "wire_transfer" }),
+    );
+  });
+
+  it("never sets the due date before the issue date", async () => {
+    // Stripe due date 2025-12-10, invoice created today, 2025-12-15.
+    const { sync, billingo } = setup();
+    await sync.createInvoice(makeInvoice({ due_date: 1765360000 }));
+    expect(billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ due_date: "2025-12-15" }),
+    );
+
+    // A later Stripe due date is kept.
+    const later = setup();
+    await later.sync.createInvoice(makeInvoice({ due_date: 1766500000 }));
+    expect(later.billingo.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ due_date: "2025-12-23" }),
+    );
+  });
+
+  it("does not email the invoice by default", async () => {
+    const { sync, billingo } = setup();
+
+    await sync.createInvoice(makeInvoice());
+
+    expect(billingo.sendDocument).not.toHaveBeenCalled();
+  });
+
+  it("emails the invoice to the customer with sendEmail", async () => {
+    const { sync, billingo } = setup(makeInvoice(), { sendEmail: true });
+
+    await sync.createInvoice(makeInvoice());
+
+    expect(billingo.sendDocument).toHaveBeenCalledWith(777, [
+      "customer@example.com",
+    ]);
+  });
+
+  it("reports an email that could not be sent instead of throwing", async () => {
+    const { sync, billingo, onManualActionRequired } = setup(makeInvoice(), {
+      sendEmail: true,
+    });
+    const error = new Error("Billingo is down");
+    billingo.sendDocument.mockRejectedValueOnce(error);
+
+    const result = await sync.createInvoice(makeInvoice());
+
+    expect(result.status).toBe("created");
+    expect(onManualActionRequired).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "email_not_sent",
+        document: "invoice",
+        billingoDocumentId: 777,
+        error,
+      }),
+    );
+  });
+
+  it("requires sendDocument on a custom BillingoApi for sendEmail", () => {
+    const { sendDocument: _, ...billingo } = makeBillingo();
+
+    expect(() =>
+      createStripeBillingo({
+        stripe: makeStripe(makeInvoice()),
+        billingo,
+        blockId: 42,
+        itemName: "Online course",
+        vatRules: () => ({ vat: "AAM", reportToNav: true }),
+        onManualActionRequired: vi.fn(),
+        sendEmail: true,
+      }),
+    ).toThrow("sendDocument");
+  });
+
   it("uses the conversion rate of the fulfillment date, not today", async () => {
     // Paid 2025-12-14 23:30 UTC, which is 2025-12-15 in Budapest.
     const invoice = makeInvoice({
@@ -406,13 +521,19 @@ describe("refunds and disputes", () => {
     });
     expect(stripe.invoices.update).toHaveBeenCalledWith(
       "in_123",
-      { metadata: { billingoCancellationId: "888" } },
+      {
+        metadata: {
+          billingoCancellationId: "888",
+          billingoCancelledBy: "re_1",
+        },
+      },
       undefined,
     );
   });
 
   it("calls onManualActionRequired on a partial refund", async () => {
-    const { sync, billingo, onManualActionRequired } = setup(paidInvoice());
+    const { sync, stripe, billingo, onManualActionRequired } =
+      setup(paidInvoice());
 
     const result = await sync.handleRefund(refund(5000));
 
@@ -427,6 +548,141 @@ describe("refunds and disputes", () => {
         currency: "eur",
       }),
     );
+    expect(stripe.refunds.update).toHaveBeenCalledWith(
+      "re_1",
+      { metadata: { billingoReportedAction: "partial_refund" } },
+      undefined,
+    );
+  });
+
+  it("does not report the same refund twice", async () => {
+    const { sync, stripe, onManualActionRequired } = setup(
+      paidInvoice(),
+      {},
+      { sourceMetadata: { billingoReportedAction: "partial_refund" } },
+    );
+
+    const result = await sync.handleRefund(refund(5000));
+
+    expect(result).toMatchObject({ status: "skipped", reason: "already_reported" });
+    expect(onManualActionRequired).not.toHaveBeenCalled();
+    expect(stripe.refunds.update).not.toHaveBeenCalled();
+  });
+
+  it("reports again when the callback threw the first time", async () => {
+    const { sync, stripe, onManualActionRequired } = setup(paidInvoice());
+    onManualActionRequired.mockRejectedValueOnce(new Error("Slack is down"));
+
+    await expect(sync.handleRefund(refund(5000))).rejects.toThrow("Slack");
+    expect(stripe.refunds.update).not.toHaveBeenCalled();
+
+    await sync.handleRefund(refund(5000));
+    expect(onManualActionRequired).toHaveBeenCalledTimes(2);
+    expect(stripe.refunds.update).toHaveBeenCalledTimes(1);
+  });
+
+  it("calls onManualActionRequired on a partially lost dispute", async () => {
+    const { sync, stripe, billingo, onManualActionRequired } =
+      setup(paidInvoice());
+
+    const result = await sync.handleDisputeClosed({
+      id: "dp_1",
+      status: "lost",
+      amount: 5000,
+      currency: "eur",
+      reason: "product_not_received",
+      payment_intent: "pi_1",
+    } as unknown as Stripe.Dispute);
+
+    expect(result.status).toBe("manual_action_required");
+    expect(billingo.cancelDocument).not.toHaveBeenCalled();
+    expect(onManualActionRequired).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "partial_dispute",
+        amountReversed: 5000,
+        dispute: expect.objectContaining({ id: "dp_1" }),
+      }),
+    );
+    expect(stripe.disputes.update).toHaveBeenCalledWith(
+      "dp_1",
+      { metadata: { billingoReportedAction: "partial_dispute" } },
+      undefined,
+    );
+  });
+
+  describe("failed refunds", () => {
+    it("reports a refund that failed after it cancelled the invoice", async () => {
+      const invoice = makeInvoice({
+        metadata: {
+          billingoDocumentId: "777",
+          billingoCancellationId: "888",
+          billingoCancelledBy: "re_1",
+        },
+      });
+      const { sync, stripe, onManualActionRequired } = setup(invoice);
+
+      const result = await sync.handleRefund(refund(12900, "failed"));
+
+      expect(result.status).toBe("manual_action_required");
+      expect(onManualActionRequired).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "refund_failed",
+          previousAction: "cancelled",
+          billingoDocumentId: 777,
+          billingoCancellationId: 888,
+        }),
+      );
+      expect(stripe.refunds.update).toHaveBeenCalledWith(
+        "re_1",
+        { metadata: { billingoFailureReported: "true" } },
+        undefined,
+      );
+    });
+
+    it("reports a failed refund that was reported as partial", async () => {
+      const { sync, onManualActionRequired } = setup(
+        paidInvoice(),
+        {},
+        { sourceMetadata: { billingoReportedAction: "partial_refund" } },
+      );
+
+      await sync.handleRefund(refund(5000, "failed"));
+
+      expect(onManualActionRequired).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "refund_failed",
+          previousAction: "partial_refund",
+          billingoCancellationId: null,
+        }),
+      );
+    });
+
+    it("ignores a failed refund that was never acted on", async () => {
+      const { sync, onManualActionRequired } = setup(paidInvoice());
+
+      const result = await sync.handleRefund(refund(12900, "failed"));
+
+      expect(result).toMatchObject({ status: "skipped", reason: "not_handled" });
+      expect(onManualActionRequired).not.toHaveBeenCalled();
+    });
+
+    it("reports each failure once", async () => {
+      const { sync, onManualActionRequired } = setup(
+        paidInvoice(),
+        {},
+        {
+          sourceMetadata: {
+            billingoReportedAction: "partial_refund",
+            billingoFailureReported: "true",
+          },
+        },
+      );
+
+      const result = await sync.handleRefund(refund(5000, "failed"));
+
+      expect(result).toMatchObject({ status: "skipped", reason: "already_reported" });
+      expect(onManualActionRequired).not.toHaveBeenCalled();
+    });
   });
 
   it("ignores refunds that have not succeeded", async () => {
@@ -450,12 +706,50 @@ describe("refunds and disputes", () => {
     expect(billingo.cancelDocument).not.toHaveBeenCalled();
   });
 
-  it("throws when a full refund has no Billingo document to cancel", async () => {
-    const { sync } = setup(makeInvoice());
+  it("reports a full refund that has no Billingo document to cancel", async () => {
+    const { sync, billingo, onManualActionRequired } = setup(makeInvoice());
 
-    await expect(sync.handleRefund(refund(12900))).rejects.toThrow(
-      "No Billingo document found",
+    const result = await sync.handleRefund(refund(12900));
+
+    expect(result).toMatchObject({
+      status: "manual_action_required",
+      documentId: null,
+    });
+    expect(billingo.cancelDocument).not.toHaveBeenCalled();
+    expect(onManualActionRequired).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "no_billingo_document",
+        billingoDocumentId: null,
+        amountReversed: 12900,
+      }),
     );
+  });
+
+  it("does not cancel when one of several payments is fully refunded", async () => {
+    // Paid in two payments; this refund reverses the whole first one.
+    const invoice = makeInvoice({
+      amount_paid: 25800,
+      metadata: { billingoDocumentId: "777" },
+    });
+    const { sync, billingo, onManualActionRequired } = setup(invoice);
+
+    const result = await sync.handleRefund(refund(12900));
+
+    expect(result.status).toBe("manual_action_required");
+    expect(billingo.cancelDocument).not.toHaveBeenCalled();
+    expect(onManualActionRequired).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "partial_refund", amountReversed: 12900 }),
+    );
+  });
+
+  it("emails the storno document with sendEmail", async () => {
+    const { sync, billingo } = setup(paidInvoice(), { sendEmail: true });
+
+    await sync.handleRefund(refund(12900));
+
+    expect(billingo.sendDocument).toHaveBeenCalledWith(888, [
+      "customer@example.com",
+    ]);
   });
 
   it("cancels on a lost dispute over the whole charge", async () => {
